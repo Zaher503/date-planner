@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     google_places_key: str = ""  # photos of places from Google Places (New); empty turns it off
     google_save_hero: bool = True  # keep the photos of a Google search on disk (the first is the hero of an item with none)
     google_photo_daily_cap: int = 30  # image downloads a day (the only billed request)
+    google_photo_monthly_cap: int = 900  # and a month; Google gives 1,000 free
+    google_photo_auto: bool = True  # fetch photos every morning for listings that have no picture
+    google_photo_auto_daily_cap: int = 20  # the morning run stops here and leaves the rest for the button
 
     photon_url: str = "http://photon:2322"
     osrm_car_url: str = "http://osrm-car:5000"

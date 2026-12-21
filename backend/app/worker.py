@@ -67,6 +67,8 @@ def make_scheduler() -> BackgroundScheduler:
     sched.add_job(enqueue_once, "cron", hour=3, minute=55, args=["expand_occurrences"], id="expand_occurrences")
     sched.add_job(enqueue_once, "cron", day_of_week="sun", hour=3, minute=10, args=["ytdlp_update"], id="ytdlp_update")
     sched.add_job(enqueue_once, "cron", hour=2, minute=30, args=["backup"], id="backup")
+    # After the scans above, so it sees what they added
+    sched.add_job(enqueue_once, "cron", hour=4, minute=40, args=["google_photos"], id="google_photos")
     return sched
 
 

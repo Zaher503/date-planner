@@ -96,7 +96,7 @@ def search_photos(kind: str, item_id: uuid.UUID, db: Session = Depends(get_db), 
         raise HTTPException(409, "Saving Google photos is switched off")
     query = _query(db, kind, item_id)
     item = load(db, kind, item_id)
-    photos = google_places.photos_for(query)
+    photos = google_places.photos_for(query) or []
     got = []
     for p in photos:
         one = google_places.fetch_photo(p["name"])
@@ -107,7 +107,7 @@ def search_photos(kind: str, item_id: uuid.UUID, db: Session = Depends(get_db), 
         got.append((one[0], one[1], p["author"]))
     if not got:
         if google_places.capped():
-            raise HTTPException(429, "Today's Google photo limit is reached")
+            raise HTTPException(429, "The Google photo limit for today or this month is reached")
         return {"found": 0, "new": 0, "item": detail(db, item, user)}
     col = ItemImage.event_id if kind == "event" else ItemImage.place_id
     existing = list(db.scalars(select(ItemImage).where(col == item_id, ItemImage.kind == "google")

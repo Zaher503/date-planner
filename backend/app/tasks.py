@@ -50,6 +50,13 @@ def watch_scan(db: Session, job: Job) -> dict:
     return watch.scan_due(db)
 
 
+@handler("google_photos")
+def google_photos(db: Session, job: Job) -> dict:
+    """Fetch Google photos for listings that have no picture, within the download caps."""
+    from app import google_fill
+    return google_fill.run(db)
+
+
 @handler("expand_occurrences")
 def expand_occurrences(db: Session, job: Job) -> dict:
     """Extend every repeating event's dates 120 days ahead."""

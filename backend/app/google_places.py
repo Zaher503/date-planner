@@ -3,15 +3,25 @@
 Built to stay inside Google's free tiers, and its rules:
 - Text Search asks for place ids only and Place Details for photos only: both are free, unlimited requests.
 - Only downloading an image is billed ($7 per 1,000 after 1,000 free a month), so those are counted and stopped at
-  a daily cap (GOOGLE_PHOTO_DAILY_CAP, kept in DATA_DIR so a restart does not reset it).
+  a daily and a monthly cap (GOOGLE_PHOTO_DAILY_CAP, GOOGLE_PHOTO_MONTHLY_CAP), counted in DATA_DIR so a restart
+  does not reset them.
 - Place ids may be remembered, photo names may not (Google's terms): each image looks its name up fresh."""
 import json
 import logging
-from datetime import date
+import os
+import threading
+from contextlib import contextmanager
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from app.config import get_settings
+
+try:
+    import fcntl
+except ImportError:  # Windows, for development
+    fcntl = None
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +33,7 @@ PHOTO_WIDTH = 1200
 TIMEOUT = 10
 
 _place_ids: dict[str, str] = {}
+_thread_lock = threading.Lock()
 
 
 def enabled() -> bool:
@@ -33,25 +44,75 @@ def _usage_file():
     return get_settings().data_dir / "google_photo_usage.json"
 
 
-def used_today() -> int:
+def _today() -> date:
+    """Google's quotas turn over at midnight Pacific."""
+    return datetime.now(ZoneInfo("America/Los_Angeles")).date()
+
+
+@contextmanager
+def _locked():
+    """The api and the worker share the counter, so reading and adding to it is one step."""
+    path = _usage_file().with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _thread_lock, path.open("a") as f:
+        if fcntl:
+            fcntl.flock(f, fcntl.LOCK_EX)  # released when the file closes
+        yield
+
+
+def _saved_this_month(today: date) -> int:
+    """Google pictures on disk from this month, to start the monthly count of a counter that had none."""
+    folder = get_settings().data_dir / "media" / "item-images"
+    start = datetime(today.year, today.month, 1, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp()
+    return sum(1 for f in folder.glob("google-*") if f.stat().st_mtime >= start)
+
+
+def usage() -> tuple[int, int]:
+    """(downloads today, downloads this month). Raises if the counter is there but cannot be read."""
+    today = _today()
     try:
         data = json.loads(_usage_file().read_text())
-    except (OSError, ValueError):
-        return 0
-    return int(data.get("count", 0)) if data.get("date") == date.today().isoformat() else 0
+    except FileNotFoundError:
+        return 0, _saved_this_month(today)
+    day, count = str(data["date"]), int(data["count"])
+    if "month" not in data:  # written before the monthly count, with the server's UTC date
+        used = count if day >= today.isoformat() else 0
+        return used, max(used, _saved_this_month(today))
+    used = count if day == today.isoformat() else 0
+    return used, int(data["month_count"]) if data["month"] == today.isoformat()[:7] else 0
 
 
-def capped() -> bool:
-    return used_today() >= get_settings().google_photo_daily_cap
+def _room(daily_cap: int | None = None) -> bool:
+    s = get_settings()
+    day, month = usage()
+    cap = s.google_photo_daily_cap if daily_cap is None else min(daily_cap, s.google_photo_daily_cap)
+    return day < cap and month < s.google_photo_monthly_cap
 
 
-def _count_download() -> None:
-    f = _usage_file()
+def capped(daily_cap: int | None = None) -> bool:
+    """No download is left today or this month (also when the counter cannot be read)."""
     try:
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps({"date": date.today().isoformat(), "count": used_today() + 1}))
-    except OSError as e:
-        log.warning("could not record google photo usage: %s", e)
+        return not _room(daily_cap)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log.warning("could not read google photo usage, not downloading: %s", e)
+        return True
+
+
+def _reserve(daily_cap: int | None = None) -> bool:
+    """Count one download before it is made, so no failure or second process can go over a cap."""
+    try:
+        with _locked():
+            if not _room(daily_cap):
+                return False
+            day, month = usage()
+            today = _today().isoformat()
+            tmp = _usage_file().with_suffix(".tmp")
+            tmp.write_text(json.dumps({"date": today, "count": day + 1, "month": today[:7], "month_count": month + 1}))
+            os.replace(tmp, _usage_file())
+            return True
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log.warning("could not record google photo usage, not downloading: %s", e)
+        return False
 
 
 def _headers(mask: str | None = None) -> dict:
@@ -59,6 +120,10 @@ def _headers(mask: str | None = None) -> dict:
     if mask:
         h["X-Goog-FieldMask"] = mask
     return h
+
+
+class LookupFailed(Exception):
+    """Google could not be asked."""
 
 
 def place_id(query: str) -> str | None:
@@ -72,18 +137,22 @@ def place_id(query: str) -> str | None:
         places = r.json().get("places") or []
     except (httpx.HTTPError, ValueError) as e:
         log.warning("google place search failed: %s", e)
-        return None
+        raise LookupFailed from e
     if not places or not places[0].get("id"):
         return None
     _place_ids[query] = places[0]["id"]
     return _place_ids[query]
 
 
-def photos_for(query: str) -> list[dict]:
-    """[{name, author}] fresh from Google, at most MAX_PHOTOS. Free; nothing is kept."""
+def photos_for(query: str) -> list[dict] | None:
+    """[{name, author}] fresh from Google, at most MAX_PHOTOS; None if Google could not be asked.
+    Free; nothing is kept."""
     if not enabled() or not query.strip() or capped():
         return []
-    pid = place_id(query)
+    try:
+        pid = place_id(query)
+    except LookupFailed:
+        return None
     if not pid:
         return []
     try:
@@ -92,14 +161,15 @@ def photos_for(query: str) -> list[dict]:
         photos = r.json().get("photos") or []
     except (httpx.HTTPError, ValueError) as e:
         log.warning("google place photos failed: %s", e)
-        return []
+        return None
     return [{"name": p["name"], "author": ((p.get("authorAttributions") or [{}])[0].get("displayName"))}
             for p in photos[:MAX_PHOTOS] if p.get("name")]
 
 
-def fetch_photo(name: str) -> tuple[bytes, str] | None:
-    """The image itself: the one billed request, so it is counted against the daily cap."""
-    if capped():
+def fetch_photo(name: str, daily_cap: int | None = None) -> tuple[bytes, str] | None:
+    """The image itself: the one billed request, so it is counted against the caps first.
+    `daily_cap` lowers today's limit for this call."""
+    if not _reserve(daily_cap):
         return None
     try:
         r = httpx.get(MEDIA_URL.format(name=name), params={"maxWidthPx": PHOTO_WIDTH}, headers=_headers(),
@@ -108,5 +178,4 @@ def fetch_photo(name: str) -> tuple[bytes, str] | None:
     except httpx.HTTPError as e:
         log.warning("google photo failed: %s", e)
         return None
-    _count_download()
     return r.content, r.headers.get("content-type", "image/jpeg")
